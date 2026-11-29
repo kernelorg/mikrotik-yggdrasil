@@ -1,0 +1,247 @@
+name: Build and release
+
+# Builds ghcr.io/<owner>/mikrotik-yggdrasil for linux/arm64, linux/arm/v7 and
+# linux/amd64 from an upstream yggdrasil-go release and publishes a GitHub
+# release with per-arch image tarballs (for /container add file=...) and the
+# bare static binaries.
+#
+#   schedule           daily: if upstream has a release we have not built yet,
+#                      build and release it; otherwise do nothing
+#   workflow_dispatch  build a given upstream version (empty = latest);
+#                      "force" rebuilds and replaces an existing release
+#   push / PR          build only (amd64 smoke test), nothing is published
+#
+# Version scheme: upstream v0.5.15 -> release v0.5.15, image tags 0.5.15, 0.5, latest.
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream yggdrasil-go version, e.g. 0.5.15 (empty = latest release)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild and replace the release even if it already exists'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/mikrotik-yggdrasil
+  PLATFORMS: linux/arm64,linux/arm/v7,linux/amd64
+  UPSTREAM: yggdrasil-network/yggdrasil-go
+
+jobs:
+  resolve:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      publish: ${{ steps.v.outputs.publish }}
+      latest: ${{ steps.v.outputs.latest }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          upstream_latest="$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)"
+          upstream_latest="${upstream_latest#v}"
+          version="$(printf '%s' "${INPUT_VERSION:-}" | xargs)"
+          version="${version#v}"
+          version="${version:-$upstream_latest}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::bad version '$version'"; exit 1
+          fi
+          gh api "repos/$UPSTREAM/git/ref/tags/v$version" >/dev/null \
+            || { echo "::error::upstream tag v$version not found"; exit 1; }
+
+          publish=false
+          case "$EVENT" in
+            schedule|workflow_dispatch)
+              if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                if [ "$EVENT" = workflow_dispatch ] && [ "$FORCE" = true ]; then
+                  publish=true; echo "release v$version exists, rebuilding (force)"
+                else
+                  echo "release v$version already exists, nothing to do"
+                fi
+              else
+                publish=true
+              fi ;;
+          esac
+          # "latest" only moves forward to the newest upstream release.
+          latest=false; [ "$version" = "$upstream_latest" ] && latest=true
+          echo "version=$version publish=$publish latest=$latest"
+          {
+            echo "version=$version"; echo "publish=$publish"; echo "latest=$latest"
+          } >>"$GITHUB_OUTPUT"
+
+  test:
+    name: Build and smoke test (amd64)
+    needs: resolve
+    if: needs.resolve.outputs.publish == 'true' || github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build amd64 image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ygg-test:ci
+          build-args: YGGDRASIL_VERSION=${{ needs.resolve.outputs.version }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: |
+          set -eux
+          docker image ls ygg-test:ci
+          docker run --rm --entrypoint yggdrasil ygg-test:ci -version
+          docker run -d --name ygg --cap-add NET_ADMIN --device /dev/net/tun ygg-test:ci
+          ok=
+          for i in $(seq 1 20); do
+            if docker exec ygg yggdrasilctl getself; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs ygg
+          [ -n "$ok" ]
+          docker exec ygg ip -6 addr
+          docker exec ygg ip -6 addr | grep -q 'inet6 2[0-9a-f][0-9a-f]:'
+          # The key must survive a restart (same address).
+          a1="$(docker exec ygg yggdrasil -useconffile /var/lib/yggdrasil/yggdrasil.conf -address)"
+          docker restart ygg; sleep 3
+          a2="$(docker exec ygg yggdrasil -useconffile /var/lib/yggdrasil/yggdrasil.conf -address)"
+          [ "$a1" = "$a2" ]
+          docker rm -f ygg
+
+  release:
+    name: Publish image and release
+    needs: [resolve, test]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags
+        id: tags
+        run: |
+          set -eu
+          tags="$IMAGE:$VERSION"
+          if [ "${{ needs.resolve.outputs.latest }}" = true ]; then
+            tags="$tags,$IMAGE:${VERSION%.*},$IMAGE:latest"
+          fi
+          echo "tags=$tags" >>"$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: YGGDRASIL_VERSION=${{ env.VERSION }}
+          # No provenance/SBOM attestations: they show up as "unknown/unknown"
+          # platforms in the manifest list and confuse RouterOS.
+          provenance: false
+          sbom: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Per-arch tarballs and binaries
+        run: |
+          set -eu
+          mkdir -p dist
+          for p in $(echo "$PLATFORMS" | tr ',' ' '); do
+            case "$p" in
+              linux/arm64)  a=arm64 ;;
+              linux/arm/v7) a=arm ;;
+              linux/amd64)  a=x86 ;;   # RouterOS calls amd64 "x86"
+            esac
+            # docker-archive tar, ready for /container add file=...
+            docker buildx build --platform "$p" \
+              --build-arg YGGDRASIL_VERSION="$VERSION" \
+              --provenance=false --sbom=false --cache-from type=gha \
+              -t "$IMAGE:$VERSION" \
+              --output "type=docker,dest=dist/mikrotik-yggdrasil-$VERSION-$a.tar" .
+            # bare static binaries
+            docker buildx build --platform "$p" --target binaries \
+              --build-arg YGGDRASIL_VERSION="$VERSION" \
+              --cache-from type=gha --output "type=local,dest=bin-$a" .
+            tar -C "bin-$a" -czf "dist/yggdrasil-$VERSION-linux-$a.tar.gz" yggdrasil yggdrasilctl
+          done
+          (cd dist && sha256sum * >SHA256SUMS)
+          ls -l dist
+
+      - name: Image size per arch
+        run: |
+          set -eu
+          docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' \
+            | jq -r '.manifests[] | "\(.platform.architecture)\(.platform.variant // "") \(.digest)"' \
+            | while read -r arch digest; do
+                size="$(docker buildx imagetools inspect "$IMAGE@$digest" --raw \
+                  | jq '[.layers[].size] | add')"
+                echo "$arch: $((size / 1024)) KiB compressed"
+              done | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          tag="v$VERSION"
+          cat >notes.md <<EOF
+          Yggdrasil [$tag](https://github.com/$UPSTREAM/releases/tag/$tag) for MikroTik RouterOS containers.
+
+          Image: \`$IMAGE:$VERSION\` (linux/arm64, linux/arm/v7, linux/amd64)
+
+          | File | Use |
+          |------|-----|
+          | \`mikrotik-yggdrasil-$VERSION-<arch>.tar\` | \`/container add file=...\` without registry access (arch: arm64, arm, x86) |
+          | \`yggdrasil-$VERSION-linux-<arch>.tar.gz\` | static \`yggdrasil\` and \`yggdrasilctl\` |
+          | \`SHA256SUMS\` | checksums |
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --notes-file notes.md
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --title "Yggdrasil $VERSION" \
+              --notes-file notes.md --target "$GITHUB_SHA" \
+              $( [ "${{ needs.resolve.outputs.latest }}" = true ] || echo --latest=false )
+          fi
