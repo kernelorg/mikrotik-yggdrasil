@@ -21,7 +21,7 @@ ghcr.io/kernelorg/mikrotik-yggdrasil:<версия>     # 0.5.15, 0.5, latest
 * Сборка: `golang:<ver>-alpine` на архитектуре хоста, кросс-компиляция Go без QEMU,
   `CGO_ENABLED=0 -trimpath -ldflags "-s -w"`.
 * Runtime: `busybox:musl` (~1 МБ, нужен для `sh`, `sysctl`, `ip`) +
-  статические `yggdrasil` и `yggdrasilctl` (размер по архитектурам — в summary сборки).
+  статические `yggdrasil` и `yggdrasilctl`. Образ 0.5.15 в сжатом виде: arm64 8.0 МБ, arm 8.4 МБ, x86 8.8 МБ.
 * UPX сознательно не используется: упакованный бинарник распаковывается в анонимную
   память при каждом старте. Место на флеше он экономит, а ОЗУ съедает лишнее.
   На роутере память дороже.
