@@ -13,6 +13,11 @@
 #   YGG_IPV6_FORWARDING  1 (default) sets net.ipv6.conf.all.forwarding=1 so the
 #                        container can route the node's 300::/64 subnet; 0 = skip
 #   YGG_LOGLEVEL         yggdrasil -loglevel (default info)
+#   YGG_PEERS            if set, replaces Peers from the config; URIs separated
+#                        by spaces or ";" (not commas: RouterOS uses commas
+#                        between environment variables), e.g.
+#                        "tls://a.example:443 tls://b.example:1337"
+#   YGG_LISTEN           same for Listen, e.g. "tls://0.0.0.0:9001"
 # Extra arguments are passed on to yggdrasil.
 set -eu
 
@@ -48,6 +53,43 @@ if [ ! -f "$CONF" ]; then
             -e '/^[[:space:]]*MulticastInterfaces:/,/^[[:space:]]*\]/c\  MulticastInterfaces: []' \
         >"$CONF.new"
     mv "$CONF.new" "$CONF"
+fi
+
+# Replace the JSON array "$1" in the normalised config on stdin with the URIs
+# from "$2" (separated by spaces or ";"). Peers and Listen are never the last
+# key in -normaliseconf output, so the trailing comma is always right.
+override_list() {
+    awk -v key="$1" -v list="$2" '
+        BEGIN {
+            n = split(list, a, /[ \t;]+/); s = ""
+            for (i = 1; i <= n; i++) if (a[i] != "") s = s (s == "" ? "" : ", ") "\"" a[i] "\""
+        }
+        skip { if ($0 ~ /^[[:space:]]*\],?[[:space:]]*$/) skip = 0; next }
+        $0 ~ "^[[:space:]]*\"" key "\": \\[" {
+            print "  \"" key "\": [" s "],"
+            if ($0 !~ /\]/) skip = 1
+            next
+        }
+        { print }'
+}
+
+if [ -n "${YGG_PEERS:-}${YGG_LISTEN:-}" ]; then
+    case "${YGG_PEERS:-}${YGG_LISTEN:-}" in
+        *\"*|*\\*) log "error: YGG_PEERS/YGG_LISTEN must not contain quotes or backslashes"; exit 1 ;;
+    esac
+    RUNTIME=/tmp/yggdrasil.runtime.json
+    yggdrasil -useconffile "$CONF" -normaliseconf -json >"$RUNTIME.src"
+    cp "$RUNTIME.src" "$RUNTIME"
+    if [ -n "${YGG_PEERS:-}" ]; then
+        override_list Peers "$YGG_PEERS" <"$RUNTIME" >"$RUNTIME.new" && mv "$RUNTIME.new" "$RUNTIME"
+        log "peers from YGG_PEERS: $YGG_PEERS"
+    fi
+    if [ -n "${YGG_LISTEN:-}" ]; then
+        override_list Listen "$YGG_LISTEN" <"$RUNTIME" >"$RUNTIME.new" && mv "$RUNTIME.new" "$RUNTIME"
+        log "listen from YGG_LISTEN: $YGG_LISTEN"
+    fi
+    rm -f "$RUNTIME.src"
+    CONF="$RUNTIME"
 fi
 
 if [ "${YGG_IPV6_FORWARDING:-1}" = 1 ]; then

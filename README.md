@@ -21,9 +21,15 @@ upstream подхватываются и собираются автоматич
 /app/settings set app-store-urls="https://raw.githubusercontent.com/kernelorg/mikrotik-apps/main/apps.yaml"
 ```
 
-Найдите `yggdrasil` в списке приложений (`/app` или WebFig). Перед запуском
-откройте его YAML и добавьте хотя бы один пир в `Peers`, иначе нода ни к кому
-не подключится. Пиры поближе к себе можно выбрать на
+Найдите `yggdrasil` в списке приложений (`/app` или WebFig) и задайте пиры
+в переменной `YGG_PEERS`. Без пиров нода ни к кому не подключится:
+
+```
+/app/set yggdrasil environment="yggdrasil:YGG_PEERS=tls://yggdrasil.neilalexander.dev:64648 tls://ygg2.mk16.de:1338"
+```
+
+Пиры перечисляются через пробел или `;`, но не через запятую: запятой RouterOS
+разделяет сами переменные. Пиры поближе к себе можно выбрать на
 [publicpeers.neilalexander.dev](https://publicpeers.neilalexander.dev/).
 
 ## Ручная установка
@@ -100,6 +106,9 @@ upstream подхватываются и собираются автоматич
 
 Переменные окружения обычно не нужны, но есть:
 
+- `YGG_PEERS`: пиры, заменяют `Peers` из конфига. Так их проще менять, чем
+  редактировать конфиг;
+- `YGG_LISTEN`: то же для `Listen`, например `tls://0.0.0.0:9001`;
 - `YGG_LOGLEVEL`: уровень логов, по умолчанию `info`;
 - `YGG_IPV6_FORWARDING=0`: не включать IPv6 forwarding в контейнере;
 - `YGG_CONF`, `YGG_KEY`: другие пути к конфигу и ключу.
