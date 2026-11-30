@@ -11,7 +11,10 @@
 #   YGG_CONF             config path (default: see above)
 #   YGG_KEY              key path (default /var/lib/yggdrasil/private.pem)
 #   YGG_IPV6_FORWARDING  1 (default) sets net.ipv6.conf.all.forwarding=1 so the
-#                        container can route the node's 300::/64 subnet; 0 = skip
+#                        container can route the node's 300::/64 subnet; 0 = skip.
+#                        It also routes that /64 to the container's IPv6 default
+#                        gateway (the router), because yggdrasil's 200::/7 route
+#                        on the TUN would otherwise swallow the return traffic.
 #   YGG_LOGLEVEL         yggdrasil -loglevel (default info)
 #   YGG_PEERS            if set, replaces Peers from the config; URIs separated
 #                        by spaces or ";" (not commas: RouterOS uses commas
@@ -93,7 +96,8 @@ if [ -n "${YGG_PEERS:-}${YGG_LISTEN:-}" ]; then
 fi
 
 if [ "${YGG_IPV6_FORWARDING:-1}" = 1 ]; then
-    if sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1; then
+    if sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1 ||
+       [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" = 1 ]; then
         log "IPv6 forwarding enabled"
     else
         log "warning: cannot enable IPv6 forwarding, the node subnet will not be routed"
@@ -102,8 +106,24 @@ fi
 
 [ -c /dev/net/tun ] || log "warning: /dev/net/tun is missing, the TUN interface will fail"
 
+ADDRESS="$(yggdrasil -useconffile "$CONF" -address 2>/dev/null || echo '?')"
+SUBNET="$(yggdrasil -useconffile "$CONF" -subnet 2>/dev/null || echo '?')"
 log "config $CONF"
-log "address $(yggdrasil -useconffile "$CONF" -address 2>/dev/null || echo '?')," \
-    "subnet $(yggdrasil -useconffile "$CONF" -subnet 2>/dev/null || echo '?')"
+log "address $ADDRESS, subnet $SUBNET"
+
+# The node subnet lives behind the router (it is handed out to a LAN there), so
+# its return traffic must go back to the router, not into yggdrasil's 200::/7.
+if [ "${YGG_IPV6_FORWARDING:-1}" = 1 ] && [ "$SUBNET" != '?' ]; then
+    gw6="$(ip -6 route show default 2>/dev/null | awk '/^default/ { for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')"
+    if [ -n "$gw6" ]; then
+        if ip -6 route replace "$SUBNET" via "$gw6" 2>/dev/null; then
+            log "route $SUBNET via $gw6"
+        else
+            log "warning: cannot add route $SUBNET via $gw6"
+        fi
+    else
+        log "no IPv6 default gateway, $SUBNET is not routed back to the router"
+    fi
+fi
 
 exec yggdrasil -useconffile "$CONF" -loglevel "${YGG_LOGLEVEL:-info}" "$@"
