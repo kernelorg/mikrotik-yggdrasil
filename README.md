@@ -1,132 +1,111 @@
 # mikrotik-yggdrasil
 
-[Yggdrasil](https://yggdrasil-network.github.io/) в контейнере для MikroTik.
-Работает на RouterOS 7 с пакетом `container`, на arm64, arm и x86 (CHR).
+**English** | [Русский](README.ru.md) | [Українська](README.uk.md) | [Polski](README.pl.md)
 
-Образ лежит в GitHub Container Registry:
+[Yggdrasil](https://yggdrasil-network.github.io/) node for MikroTik RouterOS 7
+containers. Architectures: arm64, arm (v7), x86 (amd64).
 
 ```
 ghcr.io/kernelorg/mikrotik-yggdrasil:latest
 ```
 
-Каждая версия совпадает с версией Yggdrasil (например, `0.5.15`). Новые релизы
-upstream подхватываются и собираются автоматически.
+Image versions follow [yggdrasil-go](https://github.com/yggdrasil-network/yggdrasil-go/releases)
+releases; new releases are built automatically.
 
-## Быстрый старт через /app
-
-Если у вас RouterOS 7.22 или новее, проще всего поставить Yggdrasil из нашего
-магазина приложений:
+## Install from the app store (RouterOS 7.22+)
 
 ```
 /app/settings set app-store-urls="https://raw.githubusercontent.com/kernelorg/mikrotik-apps/main/apps.yaml"
 ```
 
-Найдите `yggdrasil` в списке приложений (`/app` или WebFig) и задайте пиры
-в переменной `YGG_PEERS`. Без пиров нода ни к кому не подключится:
+Install `yggdrasil`. Peers are preset in `YGG_PEERS`; to change them:
 
 ```
 /app/set yggdrasil environment="yggdrasil:YGG_PEERS=tls://yggdrasil.neilalexander.dev:64648 tls://ygg2.mk16.de:1338"
 ```
 
-Пиры перечисляются через пробел или `;`, но не через запятую: запятой RouterOS
-разделяет сами переменные. Пиры поближе к себе можно выбрать на
-[publicpeers.neilalexander.dev](https://publicpeers.neilalexander.dev/).
-
-## Ручная установка
-
-Если `/app` нет или хочется всё настроить самому, контейнер ставится обычным
-способом. Сначала сеть для контейнера:
+## Manual install
 
 ```
-/interface/veth/add name=veth-ygg address=172.17.0.2/24 gateway=172.17.0.1
+/interface/veth/add name=veth-ygg address=172.17.0.2/24,fd18::2/64 gateway=172.17.0.1 gateway6=fd18::1
 /interface/bridge/add name=containers
 /ip/address/add address=172.17.0.1/24 interface=containers
+/ipv6/address/add address=fd18::1/64 interface=containers advertise=no
 /interface/bridge/port/add bridge=containers interface=veth-ygg
 /ip/firewall/nat/add chain=srcnat action=masquerade src-address=172.17.0.0/24
-```
 
-Потом сам контейнер. Том `/var/lib/yggdrasil` обязателен: там хранится ключ
-ноды, и от него зависит её адрес.
-
-```
 /container/mounts/add list=YGG src=disk1/yggdrasil dst=/var/lib/yggdrasil
+/container/envs/add list=YGG key=YGG_PEERS value="tls://yggdrasil.neilalexander.dev:64648 tls://ygg2.mk16.de:1338"
 /container/config/set registry-url=https://ghcr.io tmpdir=disk1/tmp
 /container/add remote-image=kernelorg/mikrotik-yggdrasil:latest interface=veth-ygg \
-    root-dir=disk1/images/yggdrasil mountlists=YGG name=yggdrasil logging=yes \
-    start-on-boot=yes
+    root-dir=disk1/images/yggdrasil mountlists=YGG envlists=YGG name=yggdrasil \
+    logging=yes start-on-boot=yes
 /container/start yggdrasil
 ```
 
-Если роутер не может скачать образ из registry, возьмите tar-архив под свою
-архитектуру со страницы [релизов](https://github.com/kernelorg/mikrotik-yggdrasil/releases),
-загрузите его на роутер и укажите `file=` вместо `remote-image=`.
-
-При первом запуске создаётся конфиг `disk1/yggdrasil/yggdrasil.conf`. Впишите
-в него пиры и перезапустите контейнер. Проверить, что всё работает:
+Without registry access, download `mikrotik-yggdrasil-<version>-<arch>.tar` from
+[Releases](https://github.com/kernelorg/mikrotik-yggdrasil/releases) and use
+`file=` instead of `remote-image=`.
 
 ```
-/container/shell yggdrasil cmd="yggdrasilctl getself"
 /container/shell yggdrasil cmd="yggdrasilctl getpeers"
+/container/shell yggdrasil cmd="yggdrasilctl getself"
 ```
 
-## Доступ к Yggdrasil с роутера и из локальной сети
+The node address (`2xx:…`) and subnet (`3xx:…::/64`) are printed in the log at start.
 
-У каждой ноды есть свой адрес вида `2xx:…` и подсеть `3xx:…::/64`. Их видно
-в логе контейнера при старте. Чтобы ходить в сеть Yggdrasil не только из
-контейнера, добавьте контейнеру IPv6 и маршрут через него:
+## Access from the router and the LAN
 
-```
-/interface/veth/set veth-ygg address=172.17.0.2/24,fd17::2/64 gateway6=fd17::1
-/ipv6/address/add address=fd17::1/64 interface=containers advertise=no
-/ipv6/route/add dst-address=200::/7 gateway=fd17::2
-```
-
-Теперь сеть доступна с самого роутера. Чтобы устройства в LAN тоже получили
-адреса Yggdrasil, раздайте им подсеть ноды (подставьте свою):
+Route `200::/7` to the container (with `/app` the interface is `veth-app-yggdrasil`
+on bridge `internal`; set the IPv6 address on it the same way and make sure the
+veth is a port of that bridge):
 
 ```
-/ipv6/address/add address=3xx:xxxx:xxxx:xxxx::1/64 interface=bridge-lan advertise=yes
+/ipv6/route/add dst-address=200::/7 gateway=fd18::2
 ```
 
-Учтите, что Yggdrasil не работает как firewall: любой узел сети может достучаться
-до ваших адресов `200::/7`. Закройте входящие соединения из `200::/7` в LAN
-правилом в `/ipv6/firewall/filter`, оставив `established,related`.
-
-Если в логе контейнера есть `cannot enable IPv6 forwarding`, RouterOS не дал
-включить маршрутизацию внутри контейнера. Тогда сеть Yggdrasil будет доступна
-только самому контейнеру.
-
-## Настройки
-
-Контейнер ищет конфиг в `/etc/yggdrasil/yggdrasil.conf`. Если его там нет,
-то берёт `/var/lib/yggdrasil/yggdrasil.conf`, а при первом запуске создаёт его.
-Если пишете конфиг сами, оставьте в нём строку
-`PrivateKeyPath: /var/lib/yggdrasil/private.pem`, иначе адрес будет меняться
-при каждом перезапуске.
-
-Переменные окружения обычно не нужны, но есть:
-
-- `YGG_PEERS`: пиры, заменяют `Peers` из конфига. Так их проще менять, чем
-  редактировать конфиг;
-- `YGG_LISTEN`: то же для `Listen`, например `tls://0.0.0.0:9001`;
-- `YGG_LOGLEVEL`: уровень логов, по умолчанию `info`;
-- `YGG_IPV6_FORWARDING=0`: не включать IPv6 forwarding в контейнере;
-- `YGG_CONF`, `YGG_KEY`: другие пути к конфигу и ключу.
-
-## Сборка
-
-Образ собирает GitHub Actions. Раз в сутки он проверяет, не вышел ли новый
-релиз [yggdrasil-go](https://github.com/yggdrasil-network/yggdrasil-go/releases),
-и если вышел, публикует образ и релиз. Собрать конкретную версию можно вручную:
-Actions → Build and release → Run workflow.
-
-Локально нужен Docker с buildx:
+Hand the node subnet to a separate IPv6-only VLAN (VLAN 9 here, replace
+`<subnet>` with the node subnet without `/64`, e.g. `300:adaa:d543:4b3b::`):
 
 ```
-docker buildx build --platform linux/arm64 --build-arg YGGDRASIL_VERSION=0.5.15 \
-    --output type=docker,dest=yggdrasil-arm64.tar .
+/interface/vlan/add interface=bridge name=vlan9-ygg vlan-id=9
+/ipv6/address/add address=<subnet>1/64 interface=vlan9-ygg advertise=yes
+/ipv6/nd/add interface=vlan9-ygg
+/ipv6/firewall/filter/add chain=forward in-interface=vlan9-ygg dst-address=200::/7 action=accept \
+    place-before=[find comment="defconf: drop everything else not coming from LAN"]
+/ipv6/firewall/filter/add chain=forward in-interface=vlan9-ygg action=reject reject-with=icmp-no-route \
+    place-before=[find comment="defconf: drop everything else not coming from LAN"]
 ```
 
-## Лицензия
+DNS for the VLAN through RA: `/ipv6/nd/set [find interface=vlan9-ygg] advertise-dns=yes dns=<DNS server in 200::/7>`.
 
-Yggdrasil распространяется под [LGPLv3](https://github.com/yggdrasil-network/yggdrasil-go/blob/develop/LICENSE).
+The container routes the subnet's return traffic back to its IPv6 gateway
+(log: `entrypoint: route <subnet>/64 via fd18::1`). Yggdrasil is not a firewall:
+any node can reach your addresses, so keep inbound `200::/7` closed in
+`/ipv6/firewall/filter`.
+
+Ping from the router: `/ping <2xx address> src-address=<subnet>1`.
+
+## Configuration
+
+| Variable | Default | |
+|----------|---------|-|
+| `YGG_PEERS` | — | peers, separated by spaces or `;` (not commas); replaces `Peers` from the config |
+| `YGG_LISTEN` | — | listen addresses, e.g. `tls://0.0.0.0:9001`; replaces `Listen` |
+| `YGG_IPV6_FORWARDING` | `1` | IPv6 forwarding and the subnet return route |
+| `YGG_LOGLEVEL` | `info` | |
+| `YGG_CONF`, `YGG_KEY` | see below | other config and key paths |
+
+Config file (HJSON): `/etc/yggdrasil/yggdrasil.conf` if mounted, otherwise
+`/var/lib/yggdrasil/yggdrasil.conf`, created on first start and editable. Keep
+`PrivateKeyPath: /var/lib/yggdrasil/private.pem` in it, otherwise the address
+changes on every restart.
+
+Public peers: [publicpeers.neilalexander.dev](https://publicpeers.neilalexander.dev/).
+A peer URI may pin the peer key: `tls://host:port?key=<hex>`. In the RouterOS
+terminal type `?` as `\?`.
+
+## License
+
+Container files: [MIT](LICENSE). Yggdrasil is distributed under
+[LGPLv3](https://github.com/yggdrasil-network/yggdrasil-go/blob/develop/LICENSE).

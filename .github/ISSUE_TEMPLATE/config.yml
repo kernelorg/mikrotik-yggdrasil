@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Yggdrasil upstream
+    url: https://github.com/yggdrasil-network/yggdrasil-go/issues
+    about: Problems in Yggdrasil itself, not in the container image
