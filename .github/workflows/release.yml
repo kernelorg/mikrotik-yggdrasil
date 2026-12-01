@@ -9,7 +9,7 @@ name: Build and release
 #                      build and release it; otherwise do nothing
 #   workflow_dispatch  build a given upstream version (empty = latest);
 #                      "force" rebuilds and replaces an existing release
-#   push / PR          build only (amd64 smoke test), nothing is published
+#   push / PR          build only (amd64 smoke test) when image files change
 #
 # Version scheme: upstream v0.5.15 -> release v0.5.15, image tags 0.5.15, 0.5, latest.
 
@@ -26,10 +26,12 @@ on:
         description: 'Rebuild and replace the release even if it already exists'
         type: boolean
         default: false
+  # Only files that change the image trigger a build; docs and community files do not.
   push:
     branches: [main]
-    paths-ignore: ['**.md']
+    paths: ['Dockerfile', 'entrypoint.sh', '.github/workflows/release.yml']
   pull_request:
+    paths: ['Dockerfile', 'entrypoint.sh', '.github/workflows/release.yml']
 
 concurrency:
   group: release-${{ github.ref }}
